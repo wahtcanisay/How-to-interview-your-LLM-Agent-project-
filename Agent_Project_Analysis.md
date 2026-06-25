@@ -92,7 +92,7 @@ DeepSeek API → 兼容 Anthropic Messages API 格式
 这意味着模型选择是**可插拔的**——换模型只需改 `.env` 里的 `MODEL_ID` 和 `ANTHROPIC_BASE_URL`。
 
 **为什么没有分层使用不同模型？**
-- 64M 项目规模下，引入多模型增加复杂度 > 带来的收益
+- ~2000 行代码的项目规模下，引入多模型增加复杂度 > 带来的收益
 - 但设计上预留了分层空间（每个 Agent 的 `MODEL` 是独立常量，可逐 Agent 覆盖）
 
 ---
@@ -377,11 +377,10 @@ memory_agent     → 不需要 session_history，只需要 read_memory tool
 - tool handler 内做参数校验：如 `CHECK_ARGS` 字典为每个 tool 定义参数合法性检查
 - 搜索无结果 → 返回空列表而非报错，让 LLM 自行判断是否需要改写 query
 
-**② Agent 层：tool-use 循环上限 + 格式校验**
+**② Agent 层：tool-use 循环上限**
 
 - intent_agent 的 tool-use 循环硬上限 `MAX_TOOL_ITERATIONS = 10`
 - System Prompt 中的"停手规则"：建完任务后必须输出文本
-- 输出格式校验：tool_call 的 JSON 解析失败检测
 
 **③ 任务图层：`validate_and_repair()` 后验校验**
 
@@ -412,7 +411,7 @@ configure_recovery({
 
 ```
 Tool 层失败   → 重试 → 换工具 → 返回结构化错误
-Agent 层失败  → 格式校验 → 简化 prompt → 降低复杂度
+Agent 层失败  → 硬上限截断 → 简化 prompt → 降低复杂度
 任务图层异常  → validate_and_repair() 自动修复 → 终止并说明原因
 模型层不可用  → 退避重试 → 切换备选模型 → 熔断
 用户层兜底    → 返回部分结果 + 失败原因 + 可操作建议
@@ -425,7 +424,7 @@ Agent 层失败  → 格式校验 → 简化 prompt → 降低复杂度
 3. **LLM 生成的不可靠输出必须有代码兜底**：`validate_and_repair()` 在调度前自动修复残缺任务图
 4. **失败要可解释**：每层失败都有明确的日志和修复记录（`[repair]` / `[deadlock]` / `[fail]`）
 
-> **简历/面试表述**：错误恢复不是简单 try-catch，而是五层分级的故障恢复体系——Tool 层参数校验与退避重试、Agent 层输出格式校验与局部重试、任务图层后验校验自动修复 LLM 生成的残缺依赖图、模型层主备切换与熔断、用户层返回部分结果与失败原因。关键原则是局部重试优于全局重跑、逐级升级而非一步到底、LLM 不可靠输出代码兜底。
+> **简历/面试表述**：错误恢复不是简单 try-catch，而是五层分级的故障恢复体系——Tool 层参数校验与退避重试、Agent 层硬上限截断与局部重试、任务图层后验校验自动修复 LLM 生成的残缺依赖图、模型层主备切换与熔断、用户层返回部分结果与失败原因。关键原则是局部重试优于全局重跑、逐级升级而非一步到底、LLM 不可靠输出代码兜底。
 
 ---
 
@@ -479,7 +478,7 @@ class Task:
 
 ## 二、运行阶段：一次任务怎么跑完
 
-### 输入 → 规划 → 执行 → 观察 → 反思 → 输出
+### 输入 → 规划 → 校验 → 执行 → 观察 → 输出
 
 以"下周五去北京出差三天"为例：
 
@@ -503,21 +502,22 @@ class Task:
   → 输出文本："已创建6个任务"
       │
       ▼
-③ 执行：main_loop 并行调度
+③ 校验（建完立刻校验，不是等执行完）
+  validate_and_repair() 后验校验任务图完整性
+  通过 → 打印任务依赖图（各 task 的 blockedBy）
+  不通过 → 自动修复（补"结果汇总"、修无效依赖、补遗漏的业务依赖）
+      │
+      ▼
+④ 执行：main_loop 并行调度
   Round 1: "事件收集" can_start → 执行
   Round 2: "天气查询"+"住宿标准"+"偏好查询" 三个并行执行
   Round 3: "行程规划" can_start → 执行（拿到前三者的 output）
   Round 4: "结果汇总" can_start → 执行
       │
       ▼
-④ 观察
+⑤ 观察
   每个 task 完成后 output 写入 JSON 文件，后续 task 通过 _collect_previous_results() 读取
   task 执行时调用 weather/search/knowledge tool，结果经 handler 处理后返回给 LLM
-      │
-      ▼
-⑤ 反思
-  validate_and_repair() 校验任务图完整性
-  如果有残缺 → 自动修复（补"结果汇总"、修无效依赖）
       │
       ▼
 ⑥ 输出
